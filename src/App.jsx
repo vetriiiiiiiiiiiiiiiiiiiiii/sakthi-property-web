@@ -227,6 +227,13 @@ export function rentDueReminderMessage(tenant, { month, year, amountDue }) {
   return `Hello ${tenant.fullName}, this is a friendly reminder that your rent of ${formatCurrency(amountDue)} for ${month} ${year} is due. Kindly pay at your earliest convenience. Thank you - Sakthi Property.`;
 }
 
+// The one record that counts for a tenant this month: a paid or part-paid one if any, else the first
+export function currentMonthRecordIndex(tenant, currentMonth, currentYear) {
+  const history = tenant?.rentHistory || [];
+  const indexes = history.map((r, i) => i).filter((i) => history[i].month === currentMonth && Number(history[i].year) === Number(currentYear));
+  return indexes.find((i) => history[i].status === 'Paid' || history[i].status === 'Partially Paid') ?? (indexes.length ? indexes[0] : -1);
+}
+
 // One entry per active tenant: their current monthly rent, and what this month's record says was paid
 export function calculateMonthlyRentStats(tenants, currentMonth, currentYear) {
   let expectedRent = 0;
@@ -235,8 +242,7 @@ export function calculateMonthlyRentStats(tenants, currentMonth, currentYear) {
   let rentOverdue = 0;
   let overdueTenants = 0;
   (tenants || []).filter((t) => t.status !== 'Archived').forEach((tenant) => {
-    const records = (tenant.rentHistory || []).filter((r) => r.month === currentMonth && Number(r.year) === Number(currentYear));
-    const record = records.find((r) => r.status === 'Paid' || r.status === 'Partially Paid') || records[0];
+    const record = (tenant.rentHistory || [])[currentMonthRecordIndex(tenant, currentMonth, currentYear)];
     const rentAmount = Number(tenant.rentAmount || record?.amount || 0);
     expectedRent += rentAmount;
     const paid = !record ? 0
@@ -2252,7 +2258,7 @@ function RentPage({ tenants, properties, onMarkPaid, onSavePayment, pushToast, o
   const [historyOf, setHistoryOf] = useState(null);
   const [paymentModal, setPaymentModal] = useState(null);
   const [closingBillTenant, setClosingBillTenant] = useState(null);
-  const [monthFilter, setMonthFilter] = useState('All');
+  const [monthFilter, setMonthFilter] = useState(MONTHS[new Date().getMonth()]);
   const [statusFilter, setStatusFilter] = useState('All');
   const [buildingFilter, setBuildingFilter] = useState('All');
   const [showPrevious, setShowPrevious] = useState(false);
@@ -2265,8 +2271,11 @@ function RentPage({ tenants, properties, onMarkPaid, onSavePayment, pushToast, o
   tenants.forEach((t) => {
     if (!showPrevious && t.status === 'Archived') return;
     if (showPrevious && t.status !== 'Archived') return;
-    if (!(t.rentHistory || []).length) {
-      const due = Number(t.rentAmount || 0);
+    const history = t.rentHistory || [];
+    const rentAmount = Number(t.rentAmount || 0);
+    // Active tenants always have exactly one row for this month, priced at their current rent
+    const currentIdx = t.status !== 'Archived' ? currentMonthRecordIndex(t, currentMonth, currentYear) : -2;
+    if (currentIdx === -1) {
       rows.push({
         tenantId: t.id,
         tenantName: t.fullName,
@@ -2275,33 +2284,37 @@ function RentPage({ tenants, properties, onMarkPaid, onSavePayment, pushToast, o
         idx: -1,
         month: currentMonth,
         year: currentYear,
-        amount: due,
-        totalDue: due,
+        amount: rentAmount,
+        totalDue: rentAmount,
         paidAmount: 0,
-        balanceAmount: due,
+        balanceAmount: rentAmount,
         status: 'Pending',
         tenantStatus: t.status,
       });
-    } else {
-      (t.rentHistory || []).forEach((r, idx) => {
-        const due = Number(r.totalDue || r.amount || 0);
-        const paid = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
-        const bal = Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - paid)));
-        rows.push({
-          tenantId: t.id,
-          tenantName: t.fullName,
-          tenantPhone: t.phone,
-          propertyId: t.propertyId,
-          idx,
-          ...r,
-          amount: due,
-          totalDue: due,
-          paidAmount: paid,
-          balanceAmount: bal,
-          tenantStatus: t.status,
-        });
-      });
     }
+    history.forEach((r, idx) => {
+      const isCurrentMonth = r.month === currentMonth && Number(r.year) === currentYear;
+      if (currentIdx >= 0 && isCurrentMonth && idx !== currentIdx) return;
+      const unpaid = !(Number(r.paidAmount) > 0) && r.status !== 'Paid' && r.status !== 'Partially Paid';
+      const due = idx === currentIdx && unpaid && rentAmount > 0
+        ? rentAmount + Math.max(0, Number(r.totalDue || 0) - Number(r.amount || 0))
+        : Number(r.totalDue || r.amount || 0);
+      const paid = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
+      const bal = idx === currentIdx && unpaid ? due : Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - paid)));
+      rows.push({
+        tenantId: t.id,
+        tenantName: t.fullName,
+        tenantPhone: t.phone,
+        propertyId: t.propertyId,
+        idx,
+        ...r,
+        amount: idx === currentIdx && unpaid && rentAmount > 0 ? rentAmount : Number(r.amount || 0),
+        totalDue: due,
+        paidAmount: paid,
+        balanceAmount: bal,
+        tenantStatus: t.status,
+      });
+    });
   });
 
   const filtered = rows.filter((r) =>
@@ -3318,7 +3331,17 @@ export default function App({ initialUser }) {
     }).catch(() => {});
   }
   function updateTenant(t) {
-    const updated = { ...t, rentHistory: ensureCurrentRentRecord(t) };
+    const now = new Date();
+    const rentAmount = Number(t.rentAmount || 0);
+    const history = ensureCurrentRentRecord(t).map((r) => {
+      const isCurrentUnpaid = r.month === MONTHS[now.getMonth()] && Number(r.year) === now.getFullYear()
+        && r.status !== 'Paid' && r.status !== 'Partially Paid' && !(Number(r.paidAmount) > 0);
+      if (!isCurrentUnpaid || !rentAmount || Number(r.amount) === rentAmount) return r;
+      if (r.id) updateRentRecord(r.id, { amount: rentAmount }).catch(() => {});
+      const carried = Math.max(0, Number(r.totalDue || 0) - Number(r.amount || 0));
+      return { ...r, amount: rentAmount, totalDue: rentAmount + carried, balanceAmount: rentAmount + carried };
+    });
+    const updated = { ...t, rentHistory: history };
     setTenants((ts) => ts.map((x) => (x.id === updated.id ? updated : x)));
     persistTenant(updated.id, updated).then((saved) => setTenants((ts) => ts.map((item) => item.id === updated.id ? { ...saved, rentHistory: updated.rentHistory } : item))).catch(() => {});
   }

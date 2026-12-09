@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import App, { calculateLandArea, calculateMonthlyRentStats, calculateTenantBalances, DashboardPage, rentDueReminderMessage, rentPaidMessage, TenantsPage } from './App';
+import App, { calculateLandArea, calculateMonthlyRentStats, currentMonthRecordIndex, calculateTenantBalances, DashboardPage, rentDueReminderMessage, rentPaidMessage, TenantsPage } from './App';
 
 test('converts length and breadth to acre, cent, square feet, and kuli', () => {
   expect(calculateLandArea(20, 30)).toEqual({
@@ -287,4 +287,14 @@ test('tenant form shows occupied properties and does not let them be picked', ()
 
   expect(screen.getByRole('button', { name: /12 HOUSE 1.*Occupied/ }).disabled).toBe(true);
   expect(screen.getByRole('button', { name: /12 HOUSE 2/ }).disabled).toBe(false);
+});
+
+test('current month rent record ignores duplicates and prefers a paid one', () => {
+  const tenant = { rentHistory: [
+    { month: 'December', year: 2026, status: 'Pending' },
+    { month: 'November', year: 2026, status: 'Paid' },
+    { month: 'December', year: 2026, status: 'Partially Paid', paidAmount: 100 },
+  ] };
+  expect(currentMonthRecordIndex(tenant, 'December', 2026)).toBe(2);
+  expect(currentMonthRecordIndex(tenant, 'January', 2027)).toBe(-1);
 });
