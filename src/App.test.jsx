@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import App, { calculateLandArea, calculateTenantBalances, DashboardPage, rentDueReminderMessage, rentPaidMessage, TenantsPage } from './App';
+import App, { calculateLandArea, calculateMonthlyRentStats, calculateTenantBalances, DashboardPage, rentDueReminderMessage, rentPaidMessage, TenantsPage } from './App';
 
 test('converts length and breadth to acre, cent, square feet, and kuli', () => {
   expect(calculateLandArea(20, 30)).toEqual({
@@ -109,10 +109,10 @@ test('dashboard rent totals exclude records from other years', () => {
     id: 'tenant-1',
     fullName: 'Current Tenant',
     status: 'Active',
+    rentAmount: 1500,
     rentHistory: [
       { month, year: now.getFullYear() - 1, amount: 9000, status: 'Paid' },
-      { month, year: now.getFullYear(), amount: 1200, status: 'Paid' },
-      { month, year: now.getFullYear(), amount: 300, status: 'Pending' },
+      { month, year: now.getFullYear(), amount: 1500, paidAmount: 1200, balanceAmount: 300, status: 'Partially Paid' },
     ],
   }];
 
@@ -254,4 +254,37 @@ test('builds WhatsApp rent receipt and monthly dues reminder messages', () => {
   expect(rentPaidMessage(tenant, { month: 'October', year: 2026, paidAmount: 8000, balanceAmount: 0 })).toMatch(/Ravi.*8,000.*October 2026 in full/);
   expect(rentPaidMessage(tenant, { month: 'October', year: 2026, paidAmount: 7500, balanceAmount: 500 })).toMatch(/Balance remaining: ₹500/);
   expect(rentDueReminderMessage(tenant, { month: 'November', year: 2026, amountDue: 8500 })).toMatch(/reminder.*8,500.*November 2026 is due/);
+});
+
+test('expected rent counts each active tenant once at their current rent', () => {
+  const tenants = [
+    // rent edited from 10,000 to 12,000 after the month's record was created
+    { status: 'Active', rentAmount: 12000, rentHistory: [{ month: 'December', year: 2026, amount: 10000, status: 'Pending' }] },
+    // two December records for one tenant
+    { status: 'Active', rentAmount: 8000, rentHistory: [
+      { month: 'December', year: 2026, amount: 8000, status: 'Pending' },
+      { month: 'December', year: 2026, amount: 8000, paidAmount: 5000, status: 'Partially Paid' },
+    ] },
+    // no record yet for this month
+    { status: 'Active', rentAmount: 5000, rentHistory: [{ month: 'November', year: 2026, amount: 5000, status: 'Paid' }] },
+    // previous tenant must not count
+    { status: 'Archived', rentAmount: 9000, rentHistory: [{ month: 'December', year: 2026, amount: 9000, status: 'Pending' }] },
+  ];
+  expect(calculateMonthlyRentStats(tenants, 'December', 2026)).toEqual({
+    expectedRent: 25000, rentCollected: 5000, rentPending: 20000, rentOverdue: 0, overdueTenants: 0,
+  });
+});
+
+test('tenant form shows occupied properties and does not let them be picked', () => {
+  const properties = [
+    { id: 'p1', name: '12 HOUSE 1', type: 'House', address: 'Street' },
+    { id: 'p2', name: '12 HOUSE 2', type: 'House', address: 'Street' },
+  ];
+  const tenants = [{ id: 't1', fullName: 'ARUNKUMAR S', propertyId: 'p1', status: 'Active', rentAmount: 13000 }];
+  render(<TenantsPage tenants={tenants} properties={properties} onAdd={() => {}} onUpdate={() => {}} onArchive={() => {}} onRestore={() => {}} pushToast={() => {}} />);
+
+  fireEvent.click(screen.getByRole('button', { name: /Add tenant/ }));
+
+  expect(screen.getByRole('button', { name: /12 HOUSE 1.*Occupied/ }).disabled).toBe(true);
+  expect(screen.getByRole('button', { name: /12 HOUSE 2/ }).disabled).toBe(false);
 });

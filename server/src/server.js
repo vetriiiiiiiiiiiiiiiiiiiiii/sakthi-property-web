@@ -148,8 +148,8 @@ app.get("/api/tenants", async (req, res, next) => { try { res.json((await prisma
 app.post("/api/tenants", async (req, res, next) => {
   try {
     const data = tenantData(req.body); if (!requireFields(res, data.propertyId, data.fullName, data.phone)) return;
+    if (await prisma.tenant.findFirst({ where: { propertyId: data.propertyId, status: "Active" } })) return res.status(409).json({ message: "This property already has an active tenant" });
     const tenant = await prisma.$transaction(async (tx) => {
-      await tx.tenant.updateMany({ where: { propertyId: data.propertyId, status: "Active" }, data: { status: "Archived", dateOfLeaving: new Date() } });
       const created = await tx.tenant.create({
         data: {
           ...data,
@@ -168,6 +168,7 @@ app.post("/api/tenants", async (req, res, next) => {
 app.put("/api/tenants/:id", async (req, res, next) => {
   try {
     const data = tenantData(req.body); if (!requireFields(res, data.propertyId, data.fullName, data.phone)) return;
+    if (await prisma.tenant.findFirst({ where: { propertyId: data.propertyId, status: "Active", id: { not: req.params.id } } })) return res.status(409).json({ message: "This property already has an active tenant" });
     const tenant = await prisma.$transaction(async (tx) => {
       await tx.familyMember.deleteMany({ where: { tenantId: req.params.id } });
       return tx.tenant.update({ where: { id: req.params.id }, data: { ...data, familyMembers: { create: (req.body.familyMembers || []).filter((member) => member.name?.trim()).map((member) => ({ relation: nullableText(member.relation), name: member.name.trim(), phone: nullableText(member.phone) })) } }, include: tenantInclude });

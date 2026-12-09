@@ -227,6 +227,30 @@ export function rentDueReminderMessage(tenant, { month, year, amountDue }) {
   return `Hello ${tenant.fullName}, this is a friendly reminder that your rent of ${formatCurrency(amountDue)} for ${month} ${year} is due. Kindly pay at your earliest convenience. Thank you - Sakthi Property.`;
 }
 
+// One entry per active tenant: their current monthly rent, and what this month's record says was paid
+export function calculateMonthlyRentStats(tenants, currentMonth, currentYear) {
+  let expectedRent = 0;
+  let rentCollected = 0;
+  let rentPending = 0;
+  let rentOverdue = 0;
+  let overdueTenants = 0;
+  (tenants || []).filter((t) => t.status !== 'Archived').forEach((tenant) => {
+    const records = (tenant.rentHistory || []).filter((r) => r.month === currentMonth && Number(r.year) === Number(currentYear));
+    const record = records.find((r) => r.status === 'Paid' || r.status === 'Partially Paid') || records[0];
+    const rentAmount = Number(tenant.rentAmount || record?.amount || 0);
+    expectedRent += rentAmount;
+    const paid = !record ? 0
+      : record.status === 'Paid' ? Number(record.paidAmount !== undefined ? record.paidAmount : (record.amount || rentAmount))
+      : record.status === 'Partially Paid' ? Number(record.paidAmount || 0)
+      : 0;
+    const due = Math.max(0, rentAmount - paid);
+    rentCollected += paid;
+    if (record?.status === 'Overdue') { rentOverdue += due; overdueTenants += 1; }
+    else rentPending += due;
+  });
+  return { expectedRent, rentCollected, rentPending, rentOverdue, overdueTenants };
+}
+
 export function calculateTenantBalances(tenant, currentMonth, currentYear) {
   const history = Array.isArray(tenant?.rentHistory) ? tenant.rentHistory : [];
   let previousOutstanding = 0;
@@ -1090,7 +1114,9 @@ function emptyTenant() {
   return { id: null, propertyId: '', fullName: '', dob: '', gender: '', maritalStatus: '', livingInHouse: 'Yes', education: '', occupation: '', religion: '', phone: '', email: '', nativeAddress: '', workAddress: '', familyCount: 0, familyMembers: [], documents: { idProof: null, addressProof: null, panProof: null }, documentsList: [], rehotraType: '', rehotraNumber: '', rentAmount: '', advanceAmount: '', maintenanceFee: '', brokerageFee: '', dateOfComing: '', dateOfLeaving: '', status: 'Active', rentHistory: [] };
 }
 
-function TenantForm({ initial, properties, onSave, onCancel, pushToast }) {
+function TenantForm({ initial, properties, tenants = [], onSave, onCancel, pushToast }) {
+  // A property can only have one active tenant; the tenant being edited keeps their own property
+  const occupiedBy = (propertyId) => tenants.find((t) => t.propertyId === propertyId && t.status !== 'Archived' && t.id !== initial?.id);
   const [form, setForm] = useState(() => {
     const base = initial ? { ...emptyTenant(), ...initial } : emptyTenant();
     if ((!base.documentsList || base.documentsList.length === 0) && base.documents) base.documentsList = legacyDocumentsToList(base.documents, { idProof: 'ID proof', addressProof: 'Address proof', panProof: 'PAN proof' });
@@ -1119,6 +1145,8 @@ function TenantForm({ initial, properties, onSave, onCancel, pushToast }) {
   function submit(e) {
     e.preventDefault();
     if (!form.fullName || !form.phone || !form.propertyId) return;
+    const holder = occupiedBy(form.propertyId);
+    if (holder) { pushToast?.(`This property is already occupied by ${holder.fullName || 'another tenant'}`); return; }
     onSave({ ...form, id: form.id || uid(), documents: { ...(form.documents || {}) }, profilePhoto: tenantPhoto || form.profilePhoto || null, rentHistory: form.rentHistory || [] });
   }
 
@@ -1148,7 +1176,7 @@ function TenantForm({ initial, properties, onSave, onCancel, pushToast }) {
         <h4>Assign property</h4>
         <div className="property-search-row"><div className="search-box property-picker-search"><Icon name="search" size={17}/><input placeholder="Search flat, house, complex..." value={propertySearch} onChange={(e)=>setPropertySearch(e.target.value)} /></div></div>
         <div className="property-picker-list">
-          {properties.filter((p)=>{ const q=propertySearch.trim().toLowerCase(); return !q || `${p.name} ${p.type} ${p.address} ${p.city} ${p.flatType||''}`.toLowerCase().includes(q); }).map((p)=><button type="button" key={p.id} className={`property-picker-option ${form.propertyId===p.id?'selected':''}`} onClick={()=>set('propertyId',p.id)}><span><strong>{p.name}</strong><small>{p.type} · {p.flatType || 'Property'} · {p.address}</small></span>{form.propertyId===p.id && <Icon name="check" size={15}/>}</button>)}
+          {properties.filter((p)=>{ const q=propertySearch.trim().toLowerCase(); return !q || `${p.name} ${p.type} ${p.address} ${p.city} ${p.flatType||''}`.toLowerCase().includes(q); }).map((p)=>{ const holder = occupiedBy(p.id); return <button type="button" key={p.id} disabled={!!holder} title={holder ? `Occupied by ${holder.fullName || 'another tenant'}` : undefined} className={`property-picker-option ${form.propertyId===p.id?'selected':''} ${holder?'occupied':''}`} onClick={()=>!holder && set('propertyId',p.id)}><span><strong>{p.name}</strong><small>{holder ? `Occupied · ${holder.fullName || 'tenant'}` : `${p.type} · ${p.flatType || 'Property'} · ${p.address}`}</small></span>{holder ? <Badge text="Occupied" tone="default" /> : form.propertyId===p.id && <Icon name="check" size={15}/>}</button>; })}
           {properties.length>0 && properties.filter((p)=>{ const q=propertySearch.trim().toLowerCase(); return !q || `${p.name} ${p.type} ${p.address} ${p.city} ${p.flatType||''}`.toLowerCase().includes(q); }).length===0 && <p className="muted small">No matching property found.</p>}
         </div>
         <input type="hidden" required value={form.propertyId} onChange={()=>{}} />
@@ -1225,29 +1253,10 @@ export function DashboardPage({ properties, tenants, bills, notifications, setPa
     const totalTenants = tenants.filter((t) => t.status !== 'Archived').length;
     const currentMonth = MONTHS[now.getMonth()];
     const currentYear = now.getFullYear();
-    const currentRentRecords = tenants.flatMap((tenant) => (tenant.rentHistory || []).filter((record) => record.month === currentMonth && Number(record.year) === currentYear));
-    const rentCollected = currentRentRecords.reduce((sum, record) => {
-      if (record.status === 'Paid') return sum + Number(record.paidAmount !== undefined ? record.paidAmount : (record.amount || 0));
-      if (record.status === 'Partially Paid') return sum + Number(record.paidAmount || 0);
-      return sum;
-    }, 0);
-    const rentOverdue = currentRentRecords.filter((record) => record.status === 'Overdue').reduce((sum, record) => {
-      const bal = record.balanceAmount !== undefined ? record.balanceAmount : Math.max(0, Number(record.totalDue || record.amount || 0) - Number(record.paidAmount || 0));
-      return sum + Number(bal || record.amount || 0);
-    }, 0);
-    const rentPending = currentRentRecords.reduce((sum, record) => {
-      if (record.status === 'Partially Paid') {
-        const bal = record.balanceAmount !== undefined ? record.balanceAmount : Math.max(0, Number(record.totalDue || record.amount || 0) - Number(record.paidAmount || 0));
-        return sum + Number(bal || 0);
-      }
-      if (record.status !== 'Paid' && record.status !== 'Overdue') {
-        return sum + Number(record.amount || 0);
-      }
-      return sum;
-    }, 0);
-    const overdueTenants = tenants.filter((tenant) => (tenant.rentHistory || []).some((record) => record.month === currentMonth && Number(record.year) === currentYear && record.status === 'Overdue')).length;
+    const rent = calculateMonthlyRentStats(tenants, currentMonth, currentYear);
+    const { rentCollected, rentPending, rentOverdue, overdueTenants, expectedRent } = rent;
     const electricity = bills.reduce((s, b) => s + Number(b.amount || 0), 0);
-    return { total, occupied, available, totalUnits, totalTenants, rentCollected, rentPending, rentOverdue, overdueTenants, electricity };
+    return { total, occupied, available, totalUnits, totalTenants, rentCollected, rentPending, rentOverdue, overdueTenants, expectedRent, electricity };
   }, [properties, tenants, bills, now.getMonth(), now.getFullYear()]);
 
   const barData = useMemo(() => {
@@ -1264,10 +1273,12 @@ export function DashboardPage({ properties, tenants, bills, notifications, setPa
           expected += total;
         }
       }));
+      // This month follows the live dashboard figures; past months come from rent history
+      if (i === 0) { expected = stats.expectedRent; collected = stats.rentCollected; }
       months.push({ label: name.slice(0, 3), expected, collected });
     }
     return months;
-  }, [tenants, now.getMonth(), now.getFullYear()]);
+  }, [tenants, stats.expectedRent, stats.rentCollected, now.getMonth(), now.getFullYear()]);
 
   const isType = (p, ...keys) => {
     const t = String(p.type || '').trim().toLowerCase();
@@ -1308,7 +1319,7 @@ export function DashboardPage({ properties, tenants, bills, notifications, setPa
         <StatCard onClick={() => handleNavProps({ status: 'Occupied' })} icon="users" label="Occupied Properties" value={stats.occupied} sub={stats.total ? `${Math.round(stats.occupied / stats.total * 100)}% occupancy` : '0% occupancy'} tone="green" />
         <StatCard onClick={() => handleNavProps({ status: 'Available' })} icon="home" label="Vacant Properties" value={stats.available} sub={stats.total ? `${Math.round(stats.available / stats.total * 100)}% vacant` : '0% vacant'} tone="purple" />
         <StatCard onClick={() => setPage('tenants')} icon="users" label="Total Tenants" value={stats.totalTenants} sub="Active tenants" tone="blue" />
-        <StatCard onClick={() => setPage('rent')} icon="cash" label="Expected Rent" value={formatCurrency(stats.rentCollected + stats.rentPending + stats.rentOverdue)} sub="This month" tone="purple" />
+        <StatCard onClick={() => setPage('rent')} icon="cash" label="Expected Rent" value={formatCurrency(stats.expectedRent)} sub="This month" tone="purple" />
         <StatCard onClick={() => setPage('rent')} icon="check" label="Rent Collected" value={formatCurrency(stats.rentCollected)} sub={stats.rentCollected + stats.rentPending + stats.rentOverdue ? `${Math.round(stats.rentCollected/(stats.rentCollected+stats.rentPending+stats.rentOverdue)*100)}% of expected` : '0% of expected'} tone="green" />
         <StatCard onClick={() => setPage('rent')} icon="cash" label="Rent Pending" value={formatCurrency(stats.rentPending)} sub={stats.rentCollected + stats.rentPending + stats.rentOverdue ? `${Math.round(stats.rentPending/(stats.rentCollected+stats.rentPending+stats.rentOverdue)*100)}% of expected` : '0% of expected'} tone="gold" />
         <StatCard onClick={() => setPage('rent')} icon="alert" label="Overdue Rent" value={formatCurrency(stats.rentOverdue)} sub={`${stats.overdueTenants} tenants`} tone="red" />
@@ -1761,7 +1772,7 @@ export function TenantsPage({ tenants, properties, bills, onAdd, onUpdate, onArc
       </div>
       {modalOpen && (
         <Modal title={editing ? 'Edit tenant' : 'Add tenant'} onClose={() => setModalOpen(false)} wide>
-          <TenantForm initial={editing} properties={properties} pushToast={pushToast} onCancel={() => setModalOpen(false)} onSave={(obj) => {
+          <TenantForm initial={editing} properties={properties} tenants={tenants} pushToast={pushToast} onCancel={() => setModalOpen(false)} onSave={(obj) => {
             if (editing) { onUpdate(obj); pushToast('Tenant updated'); } else { onAdd(obj); pushToast('Tenant added'); }
             setModalOpen(false);
           }} />

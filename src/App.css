@@ -7751,3 +7751,4 @@ table td{font-size:.88rem;line-height:1.45;}
 .rent-chip b {
   font-size: .95rem;
 }
+.property-picker-option.occupied{opacity:.55;cursor:not-allowed;background:#f4f6f8}.property-picker-option.occupied:hover{background:#f4f6f8;border-color:#e0e7ee}
