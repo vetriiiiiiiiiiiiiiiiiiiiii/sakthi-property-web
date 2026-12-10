@@ -257,16 +257,30 @@ export function calculateMonthlyRentStats(tenants, currentMonth, currentYear) {
   return { expectedRent, rentCollected, rentPending, rentOverdue, overdueTenants };
 }
 
+export function effectiveRentDue(record, tenant) {
+  const recorded = Number(record?.totalDue || record?.amount || 0);
+  if (recorded > 0) return recorded;
+  const fallback = Number(record?.paidAmount || 0) || Number(tenant?.rentAmount || 0);
+  return fallback;
+}
+
 export function calculateTenantBalances(tenant, currentMonth, currentYear) {
   const history = Array.isArray(tenant?.rentHistory) ? tenant.rentHistory : [];
   let previousOutstanding = 0;
   const previousUnpaidMonths = [];
+  const currentMonthIdx = currentMonth ? MONTHS.indexOf(currentMonth) : -1;
+  const parsedCurrentYear = currentYear ? Number(currentYear) : NaN;
 
   history.forEach((rec) => {
-    const isCurrent = currentMonth && currentYear && rec.month === currentMonth && Number(rec.year) === Number(currentYear);
-    if (isCurrent) return;
+    const recYear = Number(rec.year);
+    const recMonthIdx = MONTHS.indexOf(rec.month);
+    if (!Number.isNaN(parsedCurrentYear) && currentMonthIdx >= 0 && !Number.isNaN(recYear) && recMonthIdx >= 0) {
+      if (recYear > parsedCurrentYear || (recYear === parsedCurrentYear && recMonthIdx >= currentMonthIdx)) return;
+    } else if (currentMonth && currentYear && rec.month === currentMonth && recYear === parsedCurrentYear) {
+      return;
+    }
 
-    const baseDue = Number(rec.totalDue || rec.amount || 0);
+    const baseDue = effectiveRentDue(rec, tenant);
     const paid = Number(rec.paidAmount !== undefined ? rec.paidAmount : (rec.status === 'Paid' ? baseDue : 0));
     const balance = Number(rec.balanceAmount !== undefined ? rec.balanceAmount : (rec.status === 'Paid' ? 0 : Math.max(0, baseDue - paid)));
 
@@ -402,13 +416,19 @@ function downloadRentHistoryFile(tenant, property, format = 'pdf') {
   if (!tenant) return;
   const history = Array.isArray(tenant.rentHistory) ? tenant.rentHistory : [];
 
-  const total = history.reduce((sum, r) => sum + Number(r.totalDue || r.amount || 0), 0);
-  const paid = history.reduce((sum, r) => sum + Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? r.amount : 0)), 0);
-  const pending = history.reduce((sum, r) => sum + Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, (r.totalDue || r.amount) - (r.paidAmount || 0)))), 0);
+  const total = history.reduce((sum, r) => sum + effectiveRentDue(r, tenant), 0);
+  const paid = history.reduce((sum, r) => {
+    const due = effectiveRentDue(r, tenant);
+    return sum + Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
+  }, 0);
+  const pending = history.reduce((sum, r) => {
+    const due = effectiveRentDue(r, tenant);
+    return sum + Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - (r.paidAmount || 0))));
+  }, 0);
 
   if (format === 'pdf') {
     const rows = history.map((r) => {
-      const due = Number(r.totalDue || r.amount || 0);
+      const due = effectiveRentDue(r, tenant);
       const paidAmt = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
       const bal = Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - paidAmt)));
       return `
@@ -467,7 +487,7 @@ function downloadRentHistoryFile(tenant, property, format = 'pdf') {
 
   const safeName = String(tenant.fullName || 'tenant').replace(/[^a-zA-Z0-9-_ ]/g, '').trim() || 'tenant';
   const rows = history.map((r) => {
-    const due = Number(r.totalDue || r.amount || 0);
+    const due = effectiveRentDue(r, tenant);
     const paidAmt = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
     const bal = Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - paidAmt)));
     return {
@@ -534,7 +554,7 @@ export function downloadTenantDetailsPDF(tenant, property) {
   const history = Array.isArray(tenant.rentHistory) ? tenant.rentHistory : [];
   const familyCount = tenant.familyMembers?.length || Number(tenant.familyCount || 0);
   const transactionRows = history.map((record) => {
-    const due = Number(record.totalDue || record.amount || 0);
+    const due = effectiveRentDue(record, tenant);
     const paid = Number(record.paidAmount !== undefined ? record.paidAmount : (record.status === 'Paid' ? due : 0));
     const bal = Number(record.balanceAmount !== undefined ? record.balanceAmount : Math.max(0, due - paid));
     return `<tr><td>${escapeHtml(`${record.month || ''} ${record.year || ''}`.trim() || '—')}</td><td>${escapeHtml(formatCurrency(due))}</td><td>${escapeHtml(formatCurrency(paid))}</td><td style="${bal > 0 ? 'color:#b91c1c;font-weight:700' : ''}">${escapeHtml(formatCurrency(bal))}</td><td>${escapeHtml(record.status || 'Pending')}</td><td>${escapeHtml(formatDateTime(record.transactionDate || record.paidDate))}</td><td>${escapeHtml(formatDate(record.dueDate))}</td></tr>`;
@@ -938,7 +958,13 @@ function emptyProperty() {
 
 function PropertyForm({ initial, onSave, onCancel, pushToast }) {
   const [form, setForm] = useState(() => {
-    const base = initial ? { ...emptyProperty(), ...initial, mode: initial.type === 'Land' ? 'land' : 'building' } : emptyProperty();
+    const base = emptyProperty();
+    if (initial) {
+      Object.entries(initial).forEach(([k, v]) => {
+        if (v !== null && v !== undefined) base[k] = v;
+      });
+      base.mode = initial.type === 'Land' ? 'land' : 'building';
+    }
     if ((!base.ownerDocumentsList || base.ownerDocumentsList.length === 0) && base.ownerDocuments) base.ownerDocumentsList = legacyDocumentsToList(base.ownerDocuments, { identity: 'Owner ID proof', ownership: 'Ownership / title document', addressProof: 'Owner address proof' });
     return base;
   });
@@ -1120,11 +1146,26 @@ function emptyTenant() {
   return { id: null, propertyId: '', fullName: '', dob: '', gender: '', maritalStatus: '', livingInHouse: 'Yes', education: '', occupation: '', religion: '', phone: '', email: '', nativeAddress: '', workAddress: '', familyCount: 0, familyMembers: [], documents: { idProof: null, addressProof: null, panProof: null }, documentsList: [], rehotraType: '', rehotraNumber: '', rentAmount: '', advanceAmount: '', maintenanceFee: '', brokerageFee: '', dateOfComing: '', dateOfLeaving: '', status: 'Active', rentHistory: [] };
 }
 
+function toDateInputValue(value) {
+  if (!value) return '';
+  if (typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)) return value;
+  const dt = new Date(value);
+  return Number.isNaN(dt.getTime()) ? '' : dt.toISOString().slice(0, 10);
+}
+
 function TenantForm({ initial, properties, tenants = [], onSave, onCancel, pushToast }) {
   // A property can only have one active tenant; the tenant being edited keeps their own property
   const occupiedBy = (propertyId) => tenants.find((t) => t.propertyId === propertyId && t.status !== 'Archived' && t.id !== initial?.id);
   const [form, setForm] = useState(() => {
-    const base = initial ? { ...emptyTenant(), ...initial } : emptyTenant();
+    const base = emptyTenant();
+    if (initial) {
+      Object.entries(initial).forEach(([k, v]) => {
+        if (v !== null && v !== undefined) base[k] = v;
+      });
+      base.dob = toDateInputValue(initial.dob);
+      base.dateOfComing = toDateInputValue(initial.dateOfComing);
+      base.dateOfLeaving = toDateInputValue(initial.dateOfLeaving);
+    }
     if ((!base.documentsList || base.documentsList.length === 0) && base.documents) base.documentsList = legacyDocumentsToList(base.documents, { idProof: 'ID proof', addressProof: 'Address proof', panProof: 'PAN proof' });
     return base;
   });
@@ -1273,7 +1314,7 @@ export function DashboardPage({ properties, tenants, bills, notifications, setPa
       let expected = 0, collected = 0;
       tenants.forEach((t) => (t.rentHistory || []).forEach((r) => {
         if (r.month === name && Number(r.year) === d.getFullYear()) {
-          const total = Number(r.totalDue || r.amount || 0);
+          const total = effectiveRentDue(r, t);
           const paid = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? total : 0));
           collected += paid;
           expected += total;
@@ -1769,7 +1810,7 @@ export function TenantsPage({ tenants, properties, bills, onAdd, onUpdate, onArc
                   }}><Icon name="send" size={15} /></button>
                   {t.status !== 'Archived'
                     ? <button className="icon-btn" title="Archive" onClick={() => setConfirmArchive(t)}><Icon name="archive" size={15} /></button>
-                    : <button className="icon-btn" title="Restore" onClick={() => { onRestore(t.id); pushToast('Tenant restored'); }}><Icon name="check" size={15} /></button>}
+                    : <button className="icon-btn" title="Restore" onClick={() => { if (onRestore(t.id) !== false) pushToast('Tenant restored'); }}><Icon name="check" size={15} /></button>}
                 </td>
               </tr>
             ))}
@@ -1841,7 +1882,7 @@ export function TenantsPage({ tenants, properties, bills, onAdd, onUpdate, onArc
               <thead><tr><th>Month</th><th>Rent Due</th><th>Paid</th><th>Balance</th><th>Status</th><th>Transaction date &amp; time</th></tr></thead>
               <tbody>
                 {(historyOf.rentHistory || []).map((r, i) => {
-                  const due = Number(r.totalDue || r.amount || 0);
+                  const due = effectiveRentDue(r, historyOf);
                   const paid = Number(r.paidAmount !== undefined ? r.paidAmount : (r.status === 'Paid' ? due : 0));
                   const bal = Number(r.balanceAmount !== undefined ? r.balanceAmount : (r.status === 'Paid' ? 0 : Math.max(0, due - paid)));
                   return (
@@ -1916,9 +1957,10 @@ function RentPaymentModal({ tenant, record, properties, onClose, onSavePayment, 
 
   const [amountPaid, setAmountPaid] = useState(String(initialPaid));
   const [paymentMode, setPaymentMode] = useState(record?.paymentMethod || 'UPI');
-  const [paymentDate, setPaymentDate] = useState(
-    record?.paidDate ? new Date(record.paidDate).toISOString().slice(0, 16) : new Date().toISOString().slice(0, 16)
-  );
+  const [paymentDate, setPaymentDate] = useState(() => {
+    const parsed = record?.paidDate ? new Date(record.paidDate) : new Date();
+    return Number.isNaN(parsed.getTime()) ? new Date().toISOString().slice(0, 16) : parsed.toISOString().slice(0, 16);
+  });
   const [notes, setNotes] = useState(record?.notes || '');
 
   const numPaid = Math.max(0, Number(amountPaid) || 0);
@@ -1928,6 +1970,8 @@ function RentPaymentModal({ tenant, record, properties, onClose, onSavePayment, 
 
   function handleSubmit(e) {
     e.preventDefault();
+    const parsedPaymentDate = paymentDate ? new Date(paymentDate) : new Date();
+    const safePaidDate = Number.isNaN(parsedPaymentDate.getTime()) ? new Date().toISOString() : parsedPaymentDate.toISOString();
     if (onSavePayment) {
       onSavePayment({
         tenantId: tenant.id,
@@ -1941,7 +1985,7 @@ function RentPaymentModal({ tenant, record, properties, onClose, onSavePayment, 
         balanceAmount: remainingBalance,
         status,
         paymentMethod: paymentMode,
-        paidDate: new Date(paymentDate).toISOString(),
+        paidDate: safePaidDate,
         notes,
         // Earlier balances are rolled into this record's total due, so they are always cleared from their own months
         clearedMonths: balanceInfo.previousUnpaidMonths,
@@ -2050,7 +2094,7 @@ function FinalClosingBillModal({ tenant, properties, bills, onClose, onSettleAnd
     const history = Array.isArray(tenant.rentHistory) ? tenant.rentHistory : [];
     const list = [];
     history.forEach((rec) => {
-      const due = Number(rec.totalDue || rec.amount || 0);
+      const due = effectiveRentDue(rec, tenant);
       const paid = Number(rec.paidAmount !== undefined ? rec.paidAmount : (rec.status === 'Paid' ? due : 0));
       const bal = Number(rec.balanceAmount !== undefined ? rec.balanceAmount : (rec.status === 'Paid' ? 0 : Math.max(0, due - paid)));
       if (bal > 0) {
@@ -2492,7 +2536,7 @@ function RentPage({ tenants, properties, onMarkPaid, onSavePayment, pushToast, o
               <thead><tr><th>Month</th><th>Rent Due</th><th>Paid</th><th>Balance</th><th>Status</th><th>Transaction date &amp; time</th></tr></thead>
               <tbody>
                 {(historyOf.rentHistory || []).map((record, index) => {
-                  const due = Number(record.totalDue || record.amount || 0);
+                  const due = effectiveRentDue(record, historyOf);
                   const paid = Number(record.paidAmount !== undefined ? record.paidAmount : (record.status === 'Paid' ? due : 0));
                   const bal = Number(record.balanceAmount !== undefined ? record.balanceAmount : (record.status === 'Paid' ? 0 : Math.max(0, due - paid)));
                   return (
@@ -2629,26 +2673,71 @@ function MaintenancePage({ requests, properties, onAdd, onStatusChange, pushToas
 /* =========================================================
    REPORTS PAGE
    ========================================================= */
-function ReportsPage({ tenants, properties, onBack }) {
+export function buildRentReportRows(tenants, properties, now = new Date()) {
+  const currentMonth = MONTHS[now.getMonth()];
+  const currentYear = now.getFullYear();
+  const rows = [];
+
+  (tenants || []).forEach((t) => {
+    if (t.status === 'Archived') return;
+    const history = Array.isArray(t.rentHistory) ? t.rentHistory : [];
+    const rentAmount = Number(t.rentAmount || 0);
+    const propertyName = getPropertyName(properties, t.propertyId);
+    const currentIdx = currentMonthRecordIndex(t, currentMonth, currentYear);
+
+    if (currentIdx === -1) {
+      rows.push({
+        Tenant: t.fullName,
+        Property: propertyName,
+        Month: currentMonth,
+        Year: currentYear,
+        Amount: rentAmount,
+        Status: 'Pending',
+        propertyId: t.propertyId,
+      });
+    }
+
+    history.forEach((r, idx) => {
+      const isCurrentMonth = r.month === currentMonth && Number(r.year) === currentYear;
+      if (currentIdx >= 0 && isCurrentMonth && idx !== currentIdx) return;
+      const unpaid = !(Number(r.paidAmount) > 0) && r.status !== 'Paid' && r.status !== 'Partially Paid';
+      const storedAmount = Number(r.amount || 0) || Number(r.totalDue || 0) || Number(r.paidAmount || 0);
+      const amount = idx === currentIdx && unpaid && rentAmount > 0
+        ? rentAmount
+        : (storedAmount > 0 ? storedAmount : rentAmount);
+      rows.push({
+        Tenant: t.fullName,
+        Property: propertyName,
+        Month: r.month,
+        Year: r.year,
+        Amount: amount,
+        Status: r.status,
+        propertyId: t.propertyId,
+      });
+    });
+  });
+
+  return rows;
+}
+
+export function ReportsPage({ tenants, properties, onBack }) {
   const [tab, setTab] = useState('Rent');
-  const [year, setYear] = useState('2026');
+  const [year, setYear] = useState('All');
   const [month, setMonth] = useState('All');
   const [buildingFilter, setBuildingFilter] = useState('All');
   const [paidFilter, setPaidFilter] = useState('All');
 
   let rows = [];
   if (tab === 'Rent') {
-    tenants.forEach((t) => {
-      if (t.status === 'Archived') return;
-      (t.rentHistory || []).forEach((r) => rows.push({ Tenant: t.fullName, Property: getPropertyName(properties, t.propertyId), Month: r.month, Year: r.year, Amount: r.amount, Status: r.status, propertyId: t.propertyId }));
-    });
+    rows = buildRentReportRows(tenants, properties);
   } else if (tab === 'Tenants') {
-    rows = tenants.map((t) => ({ Tenant: t.fullName, Property: getPropertyName(properties, t.propertyId), Phone: t.phone, 'Date of coming': t.dateOfComing, 'Date of leaving': t.dateOfLeaving || '-', Status: t.status, propertyId: t.propertyId }));
+    rows = tenants.map((t) => ({ Tenant: t.fullName, Property: getPropertyName(properties, t.propertyId), Phone: t.phone, 'Date of coming': t.dateOfComing ? formatDate(t.dateOfComing) : '—', 'Date of leaving': t.dateOfLeaving ? formatDate(t.dateOfLeaving) : '-', Status: t.status, propertyId: t.propertyId }));
   } else {
     rows = tenants.map((t) => ({ Tenant: t.fullName, Property: getPropertyName(properties, t.propertyId), Advance: t.advanceAmount, Brokerage: t.brokerageFee, Maintenance: t.maintenanceFee, propertyId: t.propertyId }));
   }
 
   const filtered = rows.filter((r) =>
+    (tab !== 'Rent' || year === 'All' || Number(r.Year) === Number(year)) &&
     (tab !== 'Rent' || month === 'All' || r.Month === month) &&
     (buildingFilter === 'All' || r.propertyId === buildingFilter) &&
     (tab !== 'Rent' || paidFilter === 'All' || r.Status === paidFilter)
@@ -2662,7 +2751,7 @@ function ReportsPage({ tenants, properties, onBack }) {
     const csv = [headers.join(','), ...clean.map((r) => headers.map((h) => `"${String(r[h] ?? '').replace(/"/g, '""')}"`).join(','))].join('\n');
     const blob = new Blob([csv], { type: 'text/csv' });
     const url = URL.createObjectURL(blob);
-    const a = document.createElement('a'); a.href = url; a.download = `${tab.toLowerCase()}-report-${year}.csv`;
+    const a = document.createElement('a'); a.href = url; a.download = `${tab.toLowerCase()}-report-${year === 'All' ? 'all' : year}.csv`;
     document.body.appendChild(a); a.click(); a.remove(); URL.revokeObjectURL(url);
   }
 
@@ -2675,10 +2764,10 @@ function ReportsPage({ tenants, properties, onBack }) {
         {['Rent', 'Tenants', 'Advance'].map((tb) => (<button key={tb} className={tab === tb ? 'active' : ''} onClick={() => setTab(tb)}>{tb}</button>))}
       </div>
       <div className="toolbar">
-        <select value={year} onChange={(e) => setYear(e.target.value)}>{['2024', '2025', '2026', '2027'].map((y) => <option key={y}>{y}</option>)}</select>
+        <select value={year} onChange={(e) => setYear(e.target.value)}><option value="All">All years</option>{['2024', '2025', '2026', '2027'].map((y) => <option key={y}>{y}</option>)}</select>
         {tab === 'Rent' && <select value={month} onChange={(e) => setMonth(e.target.value)}><option>All</option>{MONTHS.map((m) => <option key={m}>{m}</option>)}</select>}
         <select value={buildingFilter} onChange={(e) => setBuildingFilter(e.target.value)}><option value="All">All buildings</option>{properties.map((p) => <option key={p.id} value={p.id}>{p.name}</option>)}</select>
-        {tab === 'Rent' && <select value={paidFilter} onChange={(e) => setPaidFilter(e.target.value)}><option value="All">All</option><option>Paid</option><option>Pending</option><option>Overdue</option></select>}
+        {tab === 'Rent' && <select value={paidFilter} onChange={(e) => setPaidFilter(e.target.value)}><option value="All">All</option><option>Paid</option><option>Partially Paid</option><option>Pending</option><option>Overdue</option></select>}
         <button className="btn btn-outline" onClick={exportCSV}><Icon name="download" size={16} /> Export CSV</button>
       </div>
       <div className="table-wrap">
@@ -3209,6 +3298,8 @@ export default function App({ initialUser }) {
       } catch {}
     }
 
+    if (!currentUser) return undefined;
+
     let active = true;
     loadRemoteData().then((data) => {
       if (!active) return;
@@ -3217,7 +3308,7 @@ export default function App({ initialUser }) {
       setNotifications((data.notifications || []).map((item) => ({ ...item, date: item.createdAt || item.date })));
     }).catch(() => {});
     return () => { active = false; };
-  }, []);
+  }, [currentUser]);
 
   useEffect(() => {
     if (STANDALONE_MODE) {
@@ -3284,6 +3375,9 @@ export default function App({ initialUser }) {
       await apiLogout();
     } catch {}
     setCurrentUser(null);
+    if (!STANDALONE_MODE) {
+      setProperties([]); setTenants([]); setBills([]); setMaintenance([]); setNotifications([]);
+    }
     try {
       localStorage.removeItem('sakthi_user_session');
     } catch {}
@@ -3332,21 +3426,57 @@ export default function App({ initialUser }) {
   }
   function updateTenant(t) {
     const now = new Date();
+    const previous = tenants.find((x) => x.id === t.id);
     const rentAmount = Number(t.rentAmount || 0);
     const history = ensureCurrentRentRecord(t).map((r) => {
-      const isCurrentUnpaid = r.month === MONTHS[now.getMonth()] && Number(r.year) === now.getFullYear()
-        && r.status !== 'Paid' && r.status !== 'Partially Paid' && !(Number(r.paidAmount) > 0);
-      if (!isCurrentUnpaid || !rentAmount || Number(r.amount) === rentAmount) return r;
+      const isUnpaid = r.status !== 'Paid' && r.status !== 'Partially Paid' && !(Number(r.paidAmount) > 0);
+      const isCurrentMonth = r.month === MONTHS[now.getMonth()] && Number(r.year) === now.getFullYear();
+      if (!isUnpaid || !rentAmount || (!isCurrentMonth && Number(r.amount || 0) > 0) || Number(r.amount) === rentAmount) return r;
       if (r.id) updateRentRecord(r.id, { amount: rentAmount }).catch(() => {});
       const carried = Math.max(0, Number(r.totalDue || 0) - Number(r.amount || 0));
       return { ...r, amount: rentAmount, totalDue: rentAmount + carried, balanceAmount: rentAmount + carried };
     });
     const updated = { ...t, rentHistory: history };
     setTenants((ts) => ts.map((x) => (x.id === updated.id ? updated : x)));
+    if (previous && previous.propertyId !== updated.propertyId && updated.status !== 'Archived') {
+      const prevOccupied = tenants.some((x) => x.id !== updated.id && x.propertyId === previous.propertyId && x.status !== 'Archived');
+      setProperties((ps) => ps.map((p) => {
+        if (p.id === updated.propertyId) return { ...p, status: 'Occupied' };
+        if (p.id === previous.propertyId && !prevOccupied) return { ...p, status: 'Available' };
+        return p;
+      }));
+    }
     persistTenant(updated.id, updated).then((saved) => setTenants((ts) => ts.map((item) => item.id === updated.id ? { ...saved, rentHistory: updated.rentHistory } : item))).catch(() => {});
   }
-  function archiveTenant(id) { setTenants((ts) => ts.map((t) => (t.id === id ? { ...t, status: 'Archived', dateOfLeaving: t.dateOfLeaving || new Date().toISOString().slice(0, 10) } : t))); setTenantStatus(id, 'Archived').catch(() => {}); }
-  function restoreTenant(id) { setTenants((ts) => ts.map((t) => (t.id === id ? { ...t, status: 'Active' } : t))); setTenantStatus(id, 'Active').catch(() => {}); }
+  function archiveTenant(id) {
+    const target = tenants.find((t) => t.id === id);
+    setTenants((ts) => ts.map((t) => (t.id === id ? { ...t, status: 'Archived', dateOfLeaving: t.dateOfLeaving || new Date().toISOString().slice(0, 10) } : t)));
+    setTenantStatus(id, 'Archived').catch(() => {});
+    if (target?.propertyId) {
+      const otherActive = tenants.some((t) => t.id !== id && t.propertyId === target.propertyId && t.status !== 'Archived');
+      if (!otherActive) {
+        setProperties((ps) => ps.map((p) => (p.id === target.propertyId ? { ...p, status: 'Available' } : p)));
+        const prop = properties.find((p) => p.id === target.propertyId);
+        if (prop) persistProperty(prop.id, { ...prop, status: 'Available' }).catch(() => {});
+      }
+    }
+  }
+  function restoreTenant(id) {
+    const target = tenants.find((t) => t.id === id);
+    if (target?.propertyId) {
+      const holder = tenants.find((t) => t.id !== id && t.propertyId === target.propertyId && t.status !== 'Archived');
+      if (holder) {
+        pushToast(`This property is already occupied by ${holder.fullName || 'another tenant'}`, 'danger');
+        return false;
+      }
+      setProperties((ps) => ps.map((p) => (p.id === target.propertyId ? { ...p, status: 'Occupied' } : p)));
+      const prop = properties.find((p) => p.id === target.propertyId);
+      if (prop) persistProperty(prop.id, { ...prop, status: 'Occupied' }).catch(() => {});
+    }
+    setTenants((ts) => ts.map((t) => (t.id === id ? { ...t, status: 'Active', dateOfLeaving: '' } : t)));
+    setTenantStatus(id, 'Active').catch(() => {});
+    return true;
+  }
   function markRentPaid(tenantId, idx) {
     const tenant = tenants.find((t) => t.id === tenantId);
     if (!tenant) return;

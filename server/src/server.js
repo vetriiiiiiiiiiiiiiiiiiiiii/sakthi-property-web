@@ -14,7 +14,11 @@ const allowedOrigins = String(process.env.CLIENT_ORIGINS || "http://localhost:30
 const tenantInclude = { familyMembers: true, documents: true, rentHistory: true };
 const nullableNumber = (value) => value === "" || value === undefined || value === null ? null : Number(value);
 const nullableInt = (value) => value === "" || value === undefined || value === null ? null : Number.parseInt(value, 10);
-const nullableDate = (value) => value ? new Date(value) : null;
+const nullableDate = (value) => {
+  if (!value) return null;
+  const dt = new Date(value);
+  return Number.isNaN(dt.getTime()) ? null : dt;
+};
 const nullableText = (value) => value === "" || value === undefined ? null : value;
 
 app.set("trust proxy", 1);
@@ -142,7 +146,14 @@ app.patch("/api/properties/:id", async (req, res, next) => {
     res.json(propertyResponse(await prisma.property.update({ where: { id: req.params.id }, data })));
   } catch (error) { next(error); }
 });
-app.delete("/api/properties/:id", async (req, res, next) => { try { await prisma.property.delete({ where: { id: req.params.id } }); res.status(204).end(); } catch (error) { next(error); } });
+app.delete("/api/properties/:id", async (req, res, next) => {
+  try {
+    const tenantCount = await prisma.tenant.count({ where: { propertyId: req.params.id } });
+    if (tenantCount > 0) return res.status(409).json({ message: "Cannot delete a property with assigned tenants." });
+    await prisma.property.delete({ where: { id: req.params.id } });
+    res.status(204).end();
+  } catch (error) { next(error); }
+});
 
 app.get("/api/tenants", async (req, res, next) => { try { res.json((await prisma.tenant.findMany({ include: tenantInclude, orderBy: { createdAt: "desc" } })).map(tenantResponse)); } catch (error) { next(error); } });
 app.post("/api/tenants", async (req, res, next) => {
@@ -168,16 +179,49 @@ app.post("/api/tenants", async (req, res, next) => {
 app.put("/api/tenants/:id", async (req, res, next) => {
   try {
     const data = tenantData(req.body); if (!requireFields(res, data.propertyId, data.fullName, data.phone)) return;
-    if (await prisma.tenant.findFirst({ where: { propertyId: data.propertyId, status: "Active", id: { not: req.params.id } } })) return res.status(409).json({ message: "This property already has an active tenant" });
+    const existing = await prisma.tenant.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ message: "Tenant not found" });
+    if (data.status !== "Archived" && await prisma.tenant.findFirst({ where: { propertyId: data.propertyId, status: "Active", id: { not: req.params.id } } })) return res.status(409).json({ message: "This property already has an active tenant" });
     const tenant = await prisma.$transaction(async (tx) => {
       await tx.familyMember.deleteMany({ where: { tenantId: req.params.id } });
-      return tx.tenant.update({ where: { id: req.params.id }, data: { ...data, familyMembers: { create: (req.body.familyMembers || []).filter((member) => member.name?.trim()).map((member) => ({ relation: nullableText(member.relation), name: member.name.trim(), phone: nullableText(member.phone) })) } }, include: tenantInclude });
+      const updated = await tx.tenant.update({ where: { id: req.params.id }, data: { ...data, familyMembers: { create: (req.body.familyMembers || []).filter((member) => member.name?.trim()).map((member) => ({ relation: nullableText(member.relation), name: member.name.trim(), phone: nullableText(member.phone) })) } }, include: tenantInclude });
+      if (existing.propertyId !== data.propertyId) {
+        const prevActive = await tx.tenant.findFirst({ where: { propertyId: existing.propertyId, status: "Active", id: { not: req.params.id } } });
+        if (!prevActive) await tx.property.update({ where: { id: existing.propertyId }, data: { status: "Available" } });
+      }
+      if (data.status !== "Archived") {
+        await tx.property.update({ where: { id: data.propertyId }, data: { status: "Occupied" } });
+      }
+      return updated;
     });
     res.json(tenantResponse(tenant));
   } catch (error) { next(error); }
 });
 app.patch("/api/tenants/:id/status", async (req, res, next) => {
-  try { const archived = req.body.status === "Archived"; res.json(tenantResponse(await prisma.tenant.update({ where: { id: req.params.id }, data: { status: archived ? "Archived" : "Active", dateOfLeaving: archived ? new Date() : null }, include: tenantInclude }))); } catch (error) { next(error); }
+  try {
+    const existing = await prisma.tenant.findUnique({ where: { id: req.params.id } });
+    if (!existing) return res.status(404).json({ message: "Tenant not found" });
+    const archived = req.body.status === "Archived";
+    if (!archived) {
+      const conflict = await prisma.tenant.findFirst({ where: { propertyId: existing.propertyId, status: "Active", id: { not: req.params.id } } });
+      if (conflict) return res.status(409).json({ message: "This property already has an active tenant" });
+    }
+    const updated = await prisma.$transaction(async (tx) => {
+      const tenant = await tx.tenant.update({
+        where: { id: req.params.id },
+        data: { status: archived ? "Archived" : "Active", dateOfLeaving: archived ? (existing.dateOfLeaving || new Date()) : null },
+        include: tenantInclude,
+      });
+      if (archived) {
+        const otherActive = await tx.tenant.findFirst({ where: { propertyId: existing.propertyId, status: "Active", id: { not: req.params.id } } });
+        if (!otherActive) await tx.property.update({ where: { id: existing.propertyId }, data: { status: "Available" } });
+      } else {
+        await tx.property.update({ where: { id: existing.propertyId }, data: { status: "Occupied" } });
+      }
+      return tenantResponse(tenant);
+    });
+    res.json(updated);
+  } catch (error) { next(error); }
 });
 app.delete("/api/tenants/:id", async (req, res, next) => { try { await prisma.tenant.delete({ where: { id: req.params.id } }); res.status(204).end(); } catch (error) { next(error); } });
 
@@ -217,18 +261,9 @@ app.delete("/api/storage/:id", async (req, res, next) => { try { await prisma.st
 app.get("/api/notifications", async (req, res, next) => { try { res.json(await prisma.notification.findMany({ orderBy: { createdAt: "desc" } })); } catch (error) { next(error); } });
 app.patch("/api/notifications/:id", async (req, res, next) => { try { res.json(await prisma.notification.update({ where: { id: req.params.id }, data: { read: Boolean(req.body.read) } })); } catch (error) { next(error); } });
 
-// Health check endpoint
-app.get("/api/health", async (req, res, next) => {
-  try {
-    await prisma.admin.count();
-    res.json({ success: true, status: 'healthy', timestamp: new Date().toISOString() });
-  } catch (error) {
-    next(error);
-  }
-});
+app.get("/", (req, res) => res.json({ success: true, message: "Sakthi Property backend is running" }));
 
 // Error handling middleware
 app.use(errorHandler);
 
-app.get("/", (req, res) => res.json({ success: true, message: "Sakthi Property backend is running" }));
 app.listen(PORT, () => console.log(`Sakthi Property API running on port ${PORT}`));

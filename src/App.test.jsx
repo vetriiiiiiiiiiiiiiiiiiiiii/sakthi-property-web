@@ -1,6 +1,6 @@
 import { expect, test, vi } from 'vitest';
 import { fireEvent, render, screen, waitFor } from '@testing-library/react';
-import App, { calculateLandArea, calculateMonthlyRentStats, currentMonthRecordIndex, calculateTenantBalances, DashboardPage, rentDueReminderMessage, rentPaidMessage, TenantsPage } from './App';
+import App, { buildRentReportRows, calculateLandArea, calculateMonthlyRentStats, currentMonthRecordIndex, calculateTenantBalances, DashboardPage, effectiveRentDue, rentDueReminderMessage, rentPaidMessage, ReportsPage, TenantsPage } from './App';
 
 test('converts length and breadth to acre, cent, square feet, and kuli', () => {
   expect(calculateLandArea(20, 30)).toEqual({
@@ -297,4 +297,100 @@ test('current month rent record ignores duplicates and prefers a paid one', () =
   ] };
   expect(currentMonthRecordIndex(tenant, 'December', 2026)).toBe(2);
   expect(currentMonthRecordIndex(tenant, 'January', 2027)).toBe(-1);
+});
+
+test('rent reports use tenant monthly rent when rentHistory amounts are 0 or missing', () => {
+  const now = new Date();
+  const currentMonth = now.toLocaleDateString('en-US', { month: 'long' });
+  const currentYear = now.getFullYear();
+  const properties = [{ id: 'p1', name: 'Sakthi Homes' }];
+  const tenants = [
+    // Rent entered on tenant after an initial 0-amount record was created
+    {
+      id: 't1',
+      fullName: 'Abimanyu',
+      propertyId: 'p1',
+      status: 'Active',
+      rentAmount: 5000,
+      rentHistory: [{ month: currentMonth, year: currentYear, amount: 0, status: 'Pending' }],
+    },
+    // Active tenant with no current-month rentHistory record yet, plus older 0-amount record
+    {
+      id: 't2',
+      fullName: 'Karthik',
+      propertyId: 'p1',
+      status: 'Active',
+      rentAmount: 7500,
+      rentHistory: [{ month: 'January', year: currentYear - 1, amount: 0, status: 'Pending' }],
+    },
+    // Archived tenant should not appear in Rent report
+    {
+      id: 't3',
+      fullName: 'Former Tenant',
+      propertyId: 'p1',
+      status: 'Archived',
+      rentAmount: 6000,
+      rentHistory: [{ month: currentMonth, year: currentYear, amount: 6000, status: 'Paid' }],
+    },
+  ];
+
+  const rows = buildRentReportRows(tenants, properties, now);
+  expect(rows.find((r) => r.Tenant === 'Abimanyu').Amount).toBe(5000);
+  expect(rows.filter((r) => r.Tenant === 'Karthik').map((r) => r.Amount)).toEqual([7500, 7500]);
+  expect(rows.some((r) => r.Tenant === 'Former Tenant')).toBe(false);
+
+  render(<ReportsPage tenants={tenants} properties={properties} onBack={() => {}} />);
+  expect(screen.getByText('Abimanyu')).toBeDefined();
+  expect(screen.getByText('₹5,000')).toBeDefined();
+  expect(screen.queryByText('₹0')).toBeNull();
+
+  // Year filter filters Rent rows by year
+  fireEvent.change(screen.getByDisplayValue('All years'), { target: { value: String(currentYear - 1) } });
+  expect(screen.queryByText('Abimanyu')).toBeNull();
+  expect(screen.getByText('Karthik')).toBeDefined();
+});
+
+test('calculateTenantBalances excludes future months and effectiveRentDue falls back to tenant rent', () => {
+  const tenant = {
+    rentAmount: 5000,
+    rentHistory: [
+      { month: 'October', year: 2026, amount: 0, status: 'Pending' },
+      { month: 'November', year: 2026, amount: 5000, status: 'Pending' },
+      { month: 'December', year: 2026, amount: 5000, status: 'Pending' },
+    ],
+  };
+  expect(effectiveRentDue(tenant.rentHistory[0], tenant)).toBe(5000);
+  // Querying November 2026 should count October (5000), not December
+  const novBal = calculateTenantBalances(tenant, 'November', 2026);
+  expect(novBal.previousOutstanding).toBe(5000);
+  expect(novBal.previousUnpaidMonths.map((m) => m.month)).toEqual(['October']);
+});
+
+test('editing a tenant populates ISO date fields in YYYY-MM-DD format', () => {
+  const tenant = {
+    id: 't1',
+    propertyId: 'p1',
+    fullName: 'Abimanyu',
+    phone: '9876543210',
+    dob: '1995-05-15T00:00:00.000Z',
+    dateOfComing: '2026-10-03T00:00:00.000Z',
+    dateOfLeaving: null,
+    rentAmount: 5000,
+    status: 'Active',
+    rentHistory: [{ month: 'December', year: 2026, amount: 0, status: 'Pending' }],
+  };
+  const properties = [{ id: 'p1', name: 'Sakthi Homes', type: 'House', address: '12 Main St' }];
+
+  render(<TenantsPage tenants={[tenant]} properties={properties} onAdd={() => {}} onUpdate={() => {}} onArchive={() => {}} onRestore={() => {}} pushToast={() => {}} />);
+
+  // Rent history modal falls back to tenant.rentAmount instead of ₹0 (Rent Due & Balance both ₹5,000)
+  fireEvent.click(screen.getByTitle('Rent history'));
+  expect(screen.getAllByText('₹5,000', { selector: 'td' })).toHaveLength(3);
+  fireEvent.click(document.querySelector('.modal-overlay'));
+
+  // Edit form populates YYYY-MM-DD values for date inputs
+  fireEvent.click(screen.getByTitle('Edit'));
+  expect(screen.getByLabelText('Date of birth').value).toBe('1995-05-15');
+  expect(screen.getByLabelText('Date of coming').value).toBe('2026-10-03');
+  expect(screen.getByLabelText('Date of leaving').value).toBe('');
 });
